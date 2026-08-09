@@ -20,7 +20,7 @@ public class Main {
         Random random = new Random();
 
         int failures = 0;
-        while (grid.getParticles().size() < N || failures < N) {
+        while (grid.getParticles().size() < N && failures < N) {
             int x = random.nextInt(width);
             int y = random.nextInt(height);
             failures += grid.addRandomParticle(x, y)? 1 : 0;
