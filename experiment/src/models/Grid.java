@@ -14,10 +14,6 @@ public class Grid {
         this.particles = new ArrayList<>();
     }
 
-    public int getN() {
-        return N;
-    }
-
     public int getL() {
         return L;
     }
@@ -68,7 +64,7 @@ public class Grid {
                 possible.addAll(grid.getOrDefault(new Cell((entry.getKey().getI() + 1) % M , (entry.getKey().getJ() + 1) % M), new ArrayList<>()));
                 possible.addAll(grid.getOrDefault(new Cell(entry.getKey().getI() , (entry.getKey().getJ() + 1) % M), new ArrayList<>()));
                 possible.addAll(grid.getOrDefault(new Cell((entry.getKey().getI() + M - 1) % M , (entry.getKey().getJ() + 1) % M), new ArrayList<>()));
-                cellIndexMethod(distance, neighbours, entry, possible);
+                cellIndexMethod(distance, neighbours, entry, possible, M, true);
             }
         }else{
             for(Map.Entry<Cell,List<Particle>> entry : grid.entrySet()) {
@@ -83,13 +79,13 @@ public class Grid {
                     if(entry.getKey().getI() - 1 >= 0)
                         possible.addAll(grid.getOrDefault(new Cell(entry.getKey().getI() - 1, entry.getKey().getJ() + 1), new ArrayList<>()));
                 }
-                cellIndexMethod(distance, neighbours, entry, possible);
+                cellIndexMethod(distance, neighbours, entry, possible, M, false);
             }
         }
         return neighbours;
     }
 
-    private void cellIndexMethod(double distance, Map<Particle, List<Particle>> neighbours, Map.Entry<Cell, List<Particle>> entry, Set<Particle> possible) {
+    private void cellIndexMethod(double distance, Map<Particle, List<Particle>> neighbours, Map.Entry<Cell, List<Particle>> entry, Set<Particle> possible, int M, boolean wraps) {
         for(Particle particle : entry.getValue()) {
             for(Particle other : entry.getValue()) {
                 if(!particle.equals(other) && Math.hypot(particle.getX() - other.getX(), particle.getY() - other.getY()) <= distance) {
@@ -97,9 +93,17 @@ public class Grid {
                 }
             }
             for(Particle other : possible) {
-                if(!other.equals(particle) && Math.hypot(particle.getX() - other.getX(), particle.getY() - other.getY()) <= distance) {
-                    neighbours.computeIfAbsent(particle, _ -> new ArrayList<>()).add(other);
-                    neighbours.computeIfAbsent(other, _ -> new ArrayList<>()).add(particle);
+                if(!other.equals(particle)) {
+                    double dx = particle.getX() - other.getX();
+                    double dy = particle.getY() - other.getY();
+                    if(wraps){
+                        if(dx > (double) L / M) dx = dx - L;
+                        if(dy > (double) L / M) dy = dy - L;
+                    }
+                    if(Math.hypot(dx, dy) <= distance) {
+                        neighbours.computeIfAbsent(particle, _ -> new ArrayList<>()).add(other);
+                        neighbours.computeIfAbsent(other, _ -> new ArrayList<>()).add(particle);
+                    }
                 }
             }
         }
