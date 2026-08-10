@@ -1,0 +1,9 @@
+﻿# Data / simulation outputs
+*.csv
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo

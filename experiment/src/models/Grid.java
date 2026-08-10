@@ -4,17 +4,22 @@ import java.util.*;
 
 public class Grid {
     private final int N;
-    private final int L;
+    private final double L;
     private final List<Particle> particles;
-    private final Random random = new Random();
+    private final Random random;
 
-    public Grid(int N, int L) {
+    public Grid(int N, double L) {
+        this(N, L, new Random());
+    }
+
+    public Grid(int N, double L, Random random) {
         this.N = N;
         this.L = L;
         this.particles = new ArrayList<>();
+        this.random = random;
     }
 
-    public int getL() {
+    public double getL() {
         return L;
     }
 
@@ -53,7 +58,7 @@ public class Grid {
         for (Particle particle : particles) {
             int i = (int) (particle.getX() / side);
             int j = (int) (particle.getY() / side);
-            grid.computeIfAbsent(new Cell(i, j), _ -> new ArrayList<>()).add(particle);
+            grid.computeIfAbsent(new Cell(i, j), k -> new ArrayList<>()).add(particle);
         }
 
         Map<Particle,List<Particle>> neighbours = new HashMap<>();
@@ -89,7 +94,7 @@ public class Grid {
         for(Particle particle : entry.getValue()) {
             for(Particle other : entry.getValue()) {
                 if(!particle.equals(other) && Math.hypot(particle.getX() - other.getX(), particle.getY() - other.getY()) <= distance) {
-                    neighbours.computeIfAbsent(particle, _ -> new ArrayList<>()).add(other);
+                    neighbours.computeIfAbsent(particle, k -> new ArrayList<>()).add(other);
                 }
             }
             for(Particle other : possible) {
@@ -101,8 +106,8 @@ public class Grid {
                         if(dy > (double) L / M) dy = dy - L;
                     }
                     if(Math.hypot(dx, dy) <= distance) {
-                        neighbours.computeIfAbsent(particle, _ -> new ArrayList<>()).add(other);
-                        neighbours.computeIfAbsent(other, _ -> new ArrayList<>()).add(particle);
+                        neighbours.computeIfAbsent(particle, k -> new ArrayList<>()).add(other);
+                        neighbours.computeIfAbsent(other, k -> new ArrayList<>()).add(particle);
                     }
                 }
             }

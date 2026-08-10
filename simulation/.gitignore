@@ -1,0 +1,27 @@
+# Virtual environment
+.venv/
+venv/
+
+# Generated / local outputs
+outputs/
+!outputs/.gitkeep
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
