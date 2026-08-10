@@ -2,11 +2,11 @@ package models;
 
 public class Particle {
     private int id;
-    private int x;
-    private int y;
+    private double x;
+    private double y;
     private double radius;
 
-    public Particle(int id, int x, int y, double radius) {
+    public Particle(int id, double x, double y, double radius) {
         this.id = id;
         this.x = x;
         this.y = y;
@@ -21,7 +21,7 @@ public class Particle {
         this.id = id;
     }
 
-    public int getX() {
+    public double getX() {
         return x;
     }
 
@@ -29,7 +29,7 @@ public class Particle {
         this.x = x;
     }
 
-    public int getY() {
+    public double getY() {
         return y;
     }
 

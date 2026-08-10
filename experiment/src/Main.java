@@ -14,15 +14,14 @@ public class Main {
                 System.out.println("Invalid argument. N must be an integer. Using default value.");
             }
         }
-        int width = 20;
-        int height = 20;
-        Grid grid = new Grid(N, width, height);
+        int L = 20;
+        Grid grid = new Grid(N, L);
         Random random = new Random();
 
         int failures = 0;
         while (grid.getParticles().size() < N && failures < N) {
-            int x = random.nextInt(width);
-            int y = random.nextInt(height);
+            double x = random.nextDouble(L);
+            double y = random.nextDouble(L);
             failures += grid.addRandomParticle(x, y)? 1 : 0;
         }
 
