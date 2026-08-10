@@ -1,7 +1,10 @@
 import models.Grid;
+import models.Particle;
 import utils.CsvWriter;
 
 import java.io.IOException;
+import java.util.List;
+import java.util.Map;
 import java.util.Random;
 
 public class Main {
@@ -15,6 +18,8 @@ public class Main {
             }
         }
         int L = 20;
+        int M = 5;          // cells per side; must satisfy L/M > rc + 2*rmax
+        double rc = 1.0;    // interaction radius
         Grid grid = new Grid(N, L);
         Random random = new Random();
 
@@ -25,7 +30,9 @@ public class Main {
             failures += grid.addRandomParticle(x, y)? 1 : 0;
         }
 
-        CsvWriter.writeStatic(grid, "static.csv");
-        System.out.println("Wrote static.csv");
+        Map<Particle, List<Particle>> neighbours = grid.nearestNeighbour(M, rc);
+
+        CsvWriter.writeOutput(grid, neighbours, "output.csv");
+        System.out.println("Wrote output.csv");
     }
 }
