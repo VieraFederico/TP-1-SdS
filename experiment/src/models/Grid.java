@@ -1,8 +1,6 @@
 package models;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Random;
+import java.util.*;
 
 public class Grid {
     private final int N;
@@ -50,5 +48,16 @@ public class Grid {
 
         particles.add(particle);
         return true;
+    }
+
+    public Map<Particle,List<Particle>> nearestNeighbour(int M, double distance) {
+        if((double) L /M <= distance+2*0.26)
+            throw new IllegalArgumentException("The algorithm won't work with those arguments. Tip: L/M <= rc+2*rmax.");
+        Particle[][] grid = new Particle[M][M];
+        Map<Particle,List<Particle>> neighbours = new HashMap<>();
+        for (Particle particle : particles) {
+
+        }
+        return neighbours;
     }
 }
