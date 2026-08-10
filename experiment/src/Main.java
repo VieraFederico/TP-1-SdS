@@ -9,7 +9,7 @@ import java.util.Random;
 
 public class Main {
     public static void main(String[] args) throws IOException {
-        int N=10;
+        int N=50;
         if(args.length > 0){
             try{
                 N = Integer.parseInt(args[0]);
