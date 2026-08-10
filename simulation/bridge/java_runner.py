@@ -112,6 +112,7 @@ _CONVENTIONAL_CLASSPATH_RELATIVE: tuple[str, ...] = (
     "experiment/out/production/TP-1-SdS",
     "experiment/bin",
     "experiment/target/classes",
+    "out/production/TP-1-SdS"
 )
 
 _LEGACY_OUTPUT_NAME = "output.csv"
