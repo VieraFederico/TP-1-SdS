@@ -51,4 +51,9 @@ public class Particle {
         double distance = Math.sqrt(dx * dx + dy * dy);
         return distance < (this.radius + other.radius);
     }
+
+    @Override
+    public boolean equals(Object o) {
+        return o instanceof Particle && this.id == ((Particle)o).id;
+    }
 }

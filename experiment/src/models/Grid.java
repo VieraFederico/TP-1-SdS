@@ -7,9 +7,7 @@ public class Grid {
     private final int L;
     private final List<Particle> particles;
     private final Random random = new Random();
-    private static final int[][] OFFSETS = {{-1, -1}, {-1, 0}, {-1, 1}, { 0, -1}, { 0, 0}, { 0, 1}, { 1, -1}, { 1, 0}, { 1, 1}};
 
-    @SuppressWarnings("unchecked")
     public Grid(int N, int L) {
         this.N = N;
         this.L = L;
@@ -51,60 +49,80 @@ public class Grid {
         return true;
     }
 
-    @SuppressWarnings("unchecked")
-    private List<Particle>[][] buildGrid(double cellSize, int M){
-        List<Particle>[][] toReturn = new ArrayList[M][M];
-        for (int i = 0; i < M; i++) {
-            for (int j = 0; j < M; j++) {
-                toReturn[i][j] = new ArrayList<>();
+    public Map<Particle,List<Particle>> nearestNeighbour(int M, double distance, boolean wraps) {
+        double side = (double) L /M;
+        if(side <= distance+2*0.26)
+            throw new IllegalArgumentException("The algorithm won't work with those arguments. Tip: L/M <= rc+2*rmax.");
+        Map<Cell,List<Particle>> grid = new HashMap<>();
+        for (Particle particle : particles) {
+            int i = (int) (particle.getX() / side);
+            int j = (int) (particle.getY() / side);
+            grid.computeIfAbsent(new Cell(i, j), _ -> new ArrayList<>()).add(particle);
+        }
+
+        Map<Particle,List<Particle>> neighbours = new HashMap<>();
+        if(wraps){
+            for(Map.Entry<Cell,List<Particle>> entry : grid.entrySet()) {
+                Set<Particle> possible = new HashSet<>(entry.getValue());
+                possible.addAll(grid.getOrDefault(new Cell((entry.getKey().getI() + 1) % M , entry.getKey().getJ()), new ArrayList<>()));
+                possible.addAll(grid.getOrDefault(new Cell((entry.getKey().getI() + 1) % M , (entry.getKey().getJ() + 1) % M), new ArrayList<>()));
+                possible.addAll(grid.getOrDefault(new Cell(entry.getKey().getI() , (entry.getKey().getJ() + 1) % M), new ArrayList<>()));
+                possible.addAll(grid.getOrDefault(new Cell((entry.getKey().getI() + M - 1) % M , (entry.getKey().getJ() + 1) % M), new ArrayList<>()));
+                cellIndexMethod(distance, neighbours, entry, possible);
+            }
+        }else{
+            for(Map.Entry<Cell,List<Particle>> entry : grid.entrySet()) {
+                Set<Particle> possible = new HashSet<>(entry.getValue());
+                if(entry.getKey().getI() + 1 < M) {
+                    possible.addAll(grid.getOrDefault(new Cell(entry.getKey().getI() + 1, entry.getKey().getJ()), new ArrayList<>()));
+                    if(entry.getKey().getJ() + 1 < M)
+                        possible.addAll(grid.getOrDefault(new Cell(entry.getKey().getI() + 1, entry.getKey().getJ() + 1), new ArrayList<>()));
+                }
+                if(entry.getKey().getJ() + 1 < M) {
+                    possible.addAll(grid.getOrDefault(new Cell(entry.getKey().getI(), entry.getKey().getJ() + 1), new ArrayList<>()));
+                    if(entry.getKey().getI() - 1 > 0)
+                        possible.addAll(grid.getOrDefault(new Cell(entry.getKey().getI() - 1, entry.getKey().getJ() + 1), new ArrayList<>()));
+                }
+                cellIndexMethod(distance, neighbours, entry, possible);
             }
         }
-
-        for (Particle particle : particles) {
-            int cx = (int) (particle.getX() / cellSize);
-            int cy = (int) (particle.getY() / cellSize);
-            toReturn[cx][cy].add(particle);
-        }
-
-        return toReturn;
+        return neighbours;
     }
 
-    public Map<Particle,List<Particle>> nearestNeighbour(int M, double distance) {
-        double cellSize = (double) L /M;
-        if(cellSize <= distance+2*0.26)
-            throw new IllegalArgumentException("The algorithm won't work with those arguments. Tip: L/M > rc+2*rmax.");
-
-        List<Particle>[][] grid = buildGrid(cellSize,M);
-        Map<Particle,List<Particle>> neighbours = new HashMap<>();
-
-        for (Particle particle : particles) {
-            List<Particle> currentNeighbors = new ArrayList<>();
-
-            int cx = (int) (particle.getX() / cellSize);
-            int cy = (int) (particle.getY() / cellSize);
-
-            for(int[] offset : OFFSETS){
-
-                int ni = cx + offset[0];
-                int nj = cy + offset[1];
-
-                if (ni < 0 || ni >= M || nj < 0 || nj >= M) continue;
-
-                for (Particle candidateNeighbor : grid[ni][nj]) {
-                    if (candidateNeighbor == particle) continue;
-                    double dx = particle.getX() - candidateNeighbor.getX();
-                    double dy = particle.getY() - candidateNeighbor.getY();
-                    double rSum = distance + particle.getRadius() + candidateNeighbor.getRadius();
-                    if (dx * dx + dy * dy < rSum * rSum) {
-                        currentNeighbors.add(candidateNeighbor);
+    private void cellIndexMethod(double distance, Map<Particle, List<Particle>> neighbours, Map.Entry<Cell, List<Particle>> entry, Set<Particle> possible) {
+        for(Particle particle : entry.getValue()) {
+            for(Particle other : possible) {
+                if(!other.equals(particle)) {
+                    if(Math.hypot(particle.getX() - other.getX(), particle.getY() - other.getY()) <= distance) {
+                        neighbours.computeIfAbsent(particle, _ -> new ArrayList<>()).add(other);
+                        neighbours.computeIfAbsent(other, _ -> new ArrayList<>()).add(particle);
                     }
                 }
             }
-
-            neighbours.put(particle, currentNeighbors);
-
         }
+        possible.clear();
+    }
 
-        return neighbours;
+    private static class Cell {
+        int i;
+        int j;
+        Cell(int i, int j) {
+            this.i = i;
+            this.j = j;
+        }
+        public int getI() {
+            return i;
+        }
+        public int getJ() {
+            return j;
+        }
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof Cell c && c.i == i && c.j == j;
+        }
+        @Override
+        public int hashCode() {
+            return Objects.hash(i, j);
+        }
     }
 }

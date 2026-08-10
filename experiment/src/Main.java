@@ -30,7 +30,7 @@ public class Main {
             failures += grid.addRandomParticle(x, y)? 1 : 0;
         }
 
-        Map<Particle, List<Particle>> neighbours = grid.nearestNeighbour(M, rc);
+        Map<Particle, List<Particle>> neighbours = grid.nearestNeighbour(M, rc, false);
 
         CsvWriter.writeOutput(grid, neighbours, "output.csv");
         System.out.println("Wrote output.csv");
