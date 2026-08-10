@@ -3,6 +3,9 @@ package models;
 import java.util.*;
 
 public class Grid {
+    private static final double R_MIN = 0.23;
+    private static final double R_MAX = 0.26;
+
     private final int N;
     private final double L;
     private final List<Particle> particles;
@@ -27,8 +30,11 @@ public class Grid {
         return particles;
     }
 
-    /** Adds a random particle into cell (x, y). Several particles can share a cell. */
     public boolean addRandomParticle(double x, double y) {
+        return addRandomParticle(x, y, false);
+    }
+
+    public boolean addRandomParticle(double x, double y, boolean wraps) {
         if (particles.size() >= N) {
             return false;
         }
@@ -36,12 +42,14 @@ public class Grid {
             return false;
         }
 
-        // r_i ~ U[0.23, 0.26]
-        double radius = 0.23 + random.nextDouble() * (0.26 - 0.23);
-        Particle particle = new Particle(particles.size() + 1, x, y, radius);
+        double radius = R_MIN + random.nextDouble() * (R_MAX - R_MIN);
+        if (!wraps && (x - radius < 0 || x + radius > L || y - radius < 0 || y + radius > L)) {
+            return false;
+        }
 
+        Particle particle = new Particle(particles.size() + 1, x, y, radius);
         for (Particle other : particles) {
-            if (particle.collidesWith(other)) {
+            if (overlaps(particle, other, wraps)) {
                 return false;
             }
         }
@@ -51,9 +59,9 @@ public class Grid {
     }
 
     public Map<Particle,List<Particle>> nearestNeighbour(int M, double distance, boolean wraps) {
-        double side = (double) L /M;
-        if(side <= distance+2*0.26)
-            throw new IllegalArgumentException("The algorithm won't work with those arguments. Tip: L/M <= rc+2*rmax.");
+        double side = (double) L / M;
+        if(side <= distance + 2 * R_MAX)
+            throw new IllegalArgumentException("The algorithm won't work with those arguments. Tip: need L/M > rc+2*rmax.");
         Map<Cell,List<Particle>> grid = new HashMap<>();
         for (Particle particle : particles) {
             int i = (int) (particle.getX() / side);
@@ -69,7 +77,8 @@ public class Grid {
                 possible.addAll(grid.getOrDefault(new Cell((entry.getKey().getI() + 1) % M , (entry.getKey().getJ() + 1) % M), new ArrayList<>()));
                 possible.addAll(grid.getOrDefault(new Cell(entry.getKey().getI() , (entry.getKey().getJ() + 1) % M), new ArrayList<>()));
                 possible.addAll(grid.getOrDefault(new Cell((entry.getKey().getI() + M - 1) % M , (entry.getKey().getJ() + 1) % M), new ArrayList<>()));
-                cellIndexMethod(distance, neighbours, entry, possible, M, true);
+                possible.removeAll(entry.getValue());
+                cellIndexMethod(distance, neighbours, entry, possible, true);
             }
         }else{
             for(Map.Entry<Cell,List<Particle>> entry : grid.entrySet()) {
@@ -84,35 +93,53 @@ public class Grid {
                     if(entry.getKey().getI() - 1 >= 0)
                         possible.addAll(grid.getOrDefault(new Cell(entry.getKey().getI() - 1, entry.getKey().getJ() + 1), new ArrayList<>()));
                 }
-                cellIndexMethod(distance, neighbours, entry, possible, M, false);
+                cellIndexMethod(distance, neighbours, entry, possible, false);
             }
         }
         return neighbours;
     }
 
-    private void cellIndexMethod(double distance, Map<Particle, List<Particle>> neighbours, Map.Entry<Cell, List<Particle>> entry, Set<Particle> possible, int M, boolean wraps) {
+    private void cellIndexMethod(double distance, Map<Particle, List<Particle>> neighbours, Map.Entry<Cell, List<Particle>> entry, Set<Particle> possible, boolean wraps) {
         for(Particle particle : entry.getValue()) {
             for(Particle other : entry.getValue()) {
-                if(!particle.equals(other) && Math.hypot(particle.getX() - other.getX(), particle.getY() - other.getY()) <= distance) {
-                    neighbours.computeIfAbsent(particle, k -> new ArrayList<>()).add(other);
+                if(!particle.equals(other) && areNeighbours(particle, other, distance, wraps)) {
+                    addUnique(neighbours, particle, other);
                 }
             }
             for(Particle other : possible) {
-                if(!other.equals(particle)) {
-                    double dx = particle.getX() - other.getX();
-                    double dy = particle.getY() - other.getY();
-                    if(wraps){
-                        if(dx > (double) L / M) dx = dx - L;
-                        if(dy > (double) L / M) dy = dy - L;
-                    }
-                    if(Math.hypot(dx, dy) <= distance) {
-                        neighbours.computeIfAbsent(particle, k -> new ArrayList<>()).add(other);
-                        neighbours.computeIfAbsent(other, k -> new ArrayList<>()).add(particle);
-                    }
+                if(!particle.equals(other) && areNeighbours(particle, other, distance, wraps)) {
+                    addUnique(neighbours, particle, other);
+                    addUnique(neighbours, other, particle);
                 }
             }
         }
-        possible.clear();
+    }
+
+    private boolean areNeighbours(Particle particle, Particle other, double rc, boolean wraps) {
+        double dx = Math.abs(particle.getX() - other.getX());
+        double dy = Math.abs(particle.getY() - other.getY());
+        if(wraps) {
+            dx = Math.min(dx, L - dx);
+            dy = Math.min(dy, L - dy);
+        }
+        return Math.hypot(dx, dy) - particle.getRadius() - other.getRadius() < rc;
+    }
+
+    private boolean overlaps(Particle particle, Particle other, boolean wraps) {
+        double dx = Math.abs(particle.getX() - other.getX());
+        double dy = Math.abs(particle.getY() - other.getY());
+        if(wraps) {
+            dx = Math.min(dx, L - dx);
+            dy = Math.min(dy, L - dy);
+        }
+        return Math.hypot(dx, dy) < particle.getRadius() + other.getRadius();
+    }
+
+    private static void addUnique(Map<Particle, List<Particle>> neighbours, Particle particle, Particle other) {
+        List<Particle> values = neighbours.computeIfAbsent(particle, k -> new ArrayList<>());
+        if(!values.contains(other)) {
+            values.add(other);
+        }
     }
 
     private static class Cell {

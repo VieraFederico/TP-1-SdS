@@ -1,12 +1,13 @@
 """Questionary interface for the Java-backed CIM companion.
 
-The interface only collects experiment parameters and delegates CIM execution
-to Java.  In particular, it never derives neighbors or measures CIM time in
-Python.
+Collects experiment parameters and delegates CIM execution to Java.
+Does not derive neighbors or measure CIM time in Python.
 """
 
 from __future__ import annotations
 
+import csv
+import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,12 +15,18 @@ from typing import Callable, TypeVar
 
 import questionary
 
-from bridge.java_runner import JavaArtifactError, RunRequest, configure_jar_path, run_cim
-from experiments.sweeps import parse_number_list, sweep_m, sweep_n, sweep_n_fixed_density
+from bridge.java_runner import JavaArtifactError, RunRequest, run_cim
+from experiments.sweeps import (
+    max_allowed_m,
+    parse_number_list,
+    sweep_m,
+    sweep_n,
+    sweep_n_fixed_density,
+)
 from parsing.parse_output import load_run
 from ui.session import get_chosen_m, save_chosen_m
 from viz.neighbor_view import show_neighbor_view
-from viz.timing_plots import optimum_m_from_summary, plot_time_vs_m, plot_time_vs_n
+from viz.timing_plots import optimum_m_by_n, plot_time_vs_m, plot_time_vs_n
 
 T = TypeVar("T")
 _OUTPUTS_DIR = Path(__file__).resolve().parents[1] / "outputs"
@@ -53,7 +60,6 @@ def _ask_value(
     positive: bool = True,
     default: str | None = None,
 ) -> T | None:
-    """Prompt until conversion succeeds, returning None when the user cancels."""
     while True:
         kwargs: dict[str, str] = {}
         if default is not None:
@@ -81,8 +87,10 @@ def _ask_float(message: str, *, default: str | None = None) -> float | None:
 
 
 def _ask_seed() -> int | None | object:
-    """Return a seed, None for random, or a private cancellation sentinel."""
-    answer = questionary.text("Seed (leave blank for random):", default="").ask()
+    answer = questionary.text(
+        "Seed (blank = one generated reproducible seed for the whole sweep):",
+        default="",
+    ).ask()
     if answer is None:
         return _CANCELLED
     if not answer.strip():
@@ -106,10 +114,25 @@ def _ask_wraps() -> bool | None:
     return choice if isinstance(choice, bool) else None
 
 
+def _ask_reps() -> int | None:
+    """Enunciado §3: repeat neighbor search 10, 100, or 1000 times."""
+    choice = questionary.select(
+        "Repetitions per point (for mean +/- std error bars)?",
+        choices=[
+            questionary.Choice("10", value=10),
+            questionary.Choice("100", value=100),
+            questionary.Choice("1000", value=1000),
+        ],
+        default=10,
+    ).ask()
+    return choice if isinstance(choice, int) else None
+
+
 def _ask_number_values(
     label: str,
     *,
     minimum_count: int = 1,
+    maximum_count: int | None = None,
     default: str | None = None,
 ) -> list[int] | None:
     while True:
@@ -128,13 +151,14 @@ def _ask_number_values(
                 raise ValueError("all values must be positive integers")
             if len(values) < minimum_count:
                 raise ValueError(f"provide at least {minimum_count} values")
+            if maximum_count is not None and len(values) > maximum_count:
+                raise ValueError(f"provide at most {maximum_count} values")
             return values
         except ValueError as exc:
             print(f"Invalid list: {exc}")
 
 
 def _ask_chosen_m() -> int | None:
-    """Ask for M, offering the last optimum/chosen value when available."""
     saved = get_chosen_m()
     if saved is not None:
         use = questionary.confirm(
@@ -146,40 +170,65 @@ def _ask_chosen_m() -> int | None:
         if use:
             return saved
     default = str(saved) if saved is not None else "5"
-    return _ask_int("Chosen M:", default=default)
+    return _ask_int("Chosen M (optimum from vary-M study):", default=default)
 
 
 def _persist_optimum_or_manual_m(directory: Path) -> None:
-    """After an M sweep: save optimum M from timing, or ask the user to enter one."""
     summary = directory / "timing_summary.csv"
     try:
-        optimum = optimum_m_from_summary(summary) if summary.is_file() else None
+        by_n = optimum_m_by_n(summary) if summary.is_file() else {}
     except (OSError, ValueError) as exc:
         print(f"Could not read timing summary for optimum M: {exc}")
-        optimum = None
+        by_n = {}
 
-    if optimum is not None:
-        print(f"Optimum M (lowest mean CIM time): {optimum}")
-        accept = questionary.confirm(
-            f"Save M = {optimum} as chosen M for later sweeps?",
-            default=True,
-        ).ask()
-        if accept:
-            path = save_chosen_m(optimum, "from_m_sweep", sweep_dir=directory)
-            print(f"Saved chosen M = {optimum} -> {path}")
-            return
-        manual = _ask_int("Enter M to save for later (or Cancel to skip):", default=str(optimum))
+    optimum: int | None = None
+    if not by_n:
+        print(
+            "Timing unavailable (no finite mean_elapsed_ns).\n"
+            "Cannot auto-select optimum M. Enter the M you want for later N sweeps."
+        )
+        manual = _ask_int("M to use later:", default="5")
         if manual is None:
             return
         path = save_chosen_m(manual, "manual", sweep_dir=directory)
         print(f"Saved chosen M = {manual} -> {path}")
         return
 
-    print(
-        "Timing unavailable (no finite mean_elapsed_ns -- legacy Main or missing timing.csv).\n"
-        "Cannot auto-select optimum M. Enter the M you want to use in later sweeps."
-    )
-    manual = _ask_int("M to use later:", default="5")
+    if len(by_n) == 1:
+        only_n, only_m = next(iter(by_n.items()))
+        if only_n < 0:
+            print(f"Optimum M (lowest mean CIM time): {only_m}")
+        else:
+            print(f"Optimum M for N={only_n}: {only_m}")
+        optimum = only_m
+    else:
+        print("Per-N optimum M (lowest mean CIM time on each curve):")
+        for n_val, m_val in by_n.items():
+            print(f"  N={n_val} -> M={m_val}")
+        # Prefer the larger N (closer to "highest possible") as default for §4.
+        default_n = max(by_n.keys())
+        choice = questionary.select(
+            "Which N's optimum M should be saved for later N sweeps?",
+            choices=[
+                questionary.Choice(f"N={n_val} (M={m_val})", value=int(n_val))
+                for n_val, m_val in by_n.items()
+            ],
+            default=default_n,
+        ).ask()
+        if choice is None:
+            return
+        optimum = by_n[int(choice)]
+        print(f"Using optimum M={optimum} from N={choice}")
+
+    accept = questionary.confirm(
+        f"Save M = {optimum} as chosen M for N sweeps?",
+        default=True,
+    ).ask()
+    if accept:
+        path = save_chosen_m(optimum, "from_m_sweep", sweep_dir=directory)
+        print(f"Saved chosen M = {optimum} -> {path}")
+        return
+    manual = _ask_int("Enter M to save for later (or Cancel to skip):", default=str(optimum))
     if manual is None:
         return
     path = save_chosen_m(manual, "manual", sweep_dir=directory)
@@ -211,17 +260,11 @@ def _single_run() -> None:
         print(f"Java failed (exit {result.returncode}).\n{result.stderr.strip()}")
         print(f"Log: {result.output_dir / 'process.log'}")
         return
-    if result.legacy and wraps:
-        print(
-            "Note: current Java Main ignores periodic boundaries and always uses walls. "
-            "The viewer will label walls."
-        )
     source = result.output_dir if result.particles_csv else result.combined_output
     if source is None:
         print(f"Java finished but produced no readable output. See {result.output_dir}")
         return
     try:
-        # Prefer Java-effective wraps from request.json / result.request.
         run = load_run(source, wraps=result.request.wraps)
         show_neighbor_view(run)
     except (OSError, ValueError) as exc:
@@ -229,174 +272,220 @@ def _single_run() -> None:
 
 
 def _run_m_sweep() -> None:
-    n = _ask_int("Fixed N:", default="100")
+    """Enunciado §3: two N values; M from 1 to max; mean +/- std vs M with error bars."""
     l = _ask_float("Fixed L:", default="20")
     rc = _ask_float("Fixed rc:", default="1")
-    wraps = _ask_wraps()
-    values = _ask_number_values("M values", default="1,2,4,5,8,10")
-    reps = _ask_int("Java repetitions per point:", default="10")
-    seed = _ask_seed()
-    if None in (n, l, rc, wraps, values, reps) or seed is _CANCELLED:
+    if None in (l, rc):
         return
-    if wraps:
-        print(
-            "Note: if Java is still on legacy Main, periodic boundaries are ignored "
-            "(walls only) until --wraps is wired."
-        )
-    print("Running M sweep...")
+    assert isinstance(l, float) and isinstance(rc, float)
+
+    m_max = max_allowed_m(l, rc)
+    print(f"Maximum allowed M for L={_fmt_param(l)}, rc={_fmt_param(rc)}: {m_max}")
+    print("(CIM requires L/M > rc + 2*r_max with r_max=0.26; larger M errors out.)")
+
+    n_values = _ask_number_values(
+        "Exactly two N values: one intermediate and the highest feasible value established beforehand",
+        minimum_count=2,
+        maximum_count=2,
+    )
+    m_default = f"1:{m_max}"
+    m_values = _ask_number_values(
+        f"M values (default 1..{m_max})",
+        default=m_default,
+    )
+    wraps = _ask_wraps()
+    reps = _ask_reps()
+    seed = _ask_seed()
+    if None in (n_values, m_values, wraps, reps) or seed is _CANCELLED:
+        return
+
+    print(
+        f"Running M sweep for N={n_values}, M={m_values[0]}..{m_values[-1]} "
+        f"({reps} reps/point)..."
+    )
     try:
-        directory = sweep_m(n=n, l=l, rc=rc, wraps=wraps, m_values=values, reps=reps, seed=seed)
+        directory = sweep_m(
+            n_values=n_values,
+            l=l,
+            rc=rc,
+            wraps=wraps,
+            m_values=m_values,
+            reps=reps,
+            seed=seed,
+        )
         chart = plot_time_vs_m(directory / "timing_summary.csv")
-        print(f"Saved sweep and chart under {directory}; chart: {chart.name}")
+        print(f"Saved sweep under {directory}")
+        print(f"PNG figure (mean +/- std whiskers vs M): {chart}")
         _persist_optimum_or_manual_m(directory)
     except (JavaArtifactError, OSError, ValueError, RuntimeError) as exc:
         print(f"Sweep failed: {exc}")
 
 
 def _run_n_sweep() -> None:
+    """Enunciado §4.1: free density, fixed L, optimum M, >=10 N values."""
     l = _ask_float("Fixed L:", default="20")
     rc = _ask_float("Fixed rc:", default="1")
     m = _ask_chosen_m()
     wraps = _ask_wraps()
     values = _ask_number_values(
-        "N values (at least 10)",
+        "N values (at least 10, from 10 to max feasible)",
         minimum_count=10,
         default="10,20,40,60,80,100,150,200,300,500",
     )
-    reps = _ask_int("Java repetitions per point:", default="10")
+    reps = _ask_reps()
     seed = _ask_seed()
     if None in (l, rc, m, wraps, values, reps) or seed is _CANCELLED:
         return
-    if wraps:
-        print(
-            "Note: if Java is still on legacy Main, periodic boundaries are ignored "
-            "(walls only) until --wraps is wired."
-        )
-    print("Running N sweep...")
+    print("Running N sweep (free density)...")
     try:
         directory = sweep_n(l=l, rc=rc, m=m, wraps=wraps, n_values=values, reps=reps, seed=seed)
         chart = plot_time_vs_n(directory / "timing_summary.csv")
-        print(f"Saved sweep and chart under {directory}; chart: {chart.name}")
+        print(f"Saved sweep under {directory}")
+        print(f"PNG figure (mean +/- std whiskers vs N): {chart}")
+        mid = values[len(values) // 2]
+        rho_hint = mid / (float(l) ** 2)
+        print(
+            f"Hint for fixed-density study: intermediate N={mid} at L={_fmt_param(l)} "
+            f"gives rho ~= {rho_hint:.6g}"
+        )
     except (JavaArtifactError, OSError, ValueError, RuntimeError) as exc:
         print(f"Sweep failed: {exc}")
 
 
 def _run_fixed_density_sweep() -> None:
-    rho = _ask_float("Density rho:", default="1")
-    rc = _ask_float("Fixed rc:", default="1")
-    m = _ask_chosen_m()
-    wraps = _ask_wraps()
-    values = _ask_number_values(
-        "N values (at least 10)",
-        minimum_count=10,
-        default="10,20,40,60,80,100,150,200,300,500",
+    """Point 4.2: derive a fixed density from an actual intermediate point of 4.1."""
+    overlay = _choose_summary_csv(
+        "Select the point 4.1 free-density summary to use as reference"
     )
-    reps = _ask_int("Java repetitions per point:", default="10")
-    seed = _ask_seed()
-    if None in (rho, rc, m, wraps, values, reps) or seed is _CANCELLED:
+    if overlay is None:
         return
-    if wraps:
-        print(
-            "Note: if Java is still on legacy Main, periodic boundaries are ignored "
-            "(walls only) until --wraps is wired."
-        )
-    print("Running N sweep at fixed density...")
+    try:
+        reference = _read_free_density_reference(overlay)
+    except (OSError, ValueError) as exc:
+        print(f"Could not use that point 4.1 summary: {exc}")
+        return
+
+    available_n = reference["n_values"]
+    assert isinstance(available_n, list)
+    intermediate_choices = available_n[1:-1] if len(available_n) >= 3 else available_n
+    reference_n = questionary.select(
+        "Choose the intermediate N whose density will remain constant:",
+        choices=[questionary.Choice(f"N={n}", value=n) for n in intermediate_choices],
+        default=intermediate_choices[len(intermediate_choices) // 2],
+    ).ask()
+    if reference_n is None:
+        return
+
+    l_reference = float(reference["l"])
+    rho = int(reference_n) / (l_reference * l_reference)
+    default_values = [n for n in available_n if n >= int(reference_n)]
+    values = _ask_number_values(
+        f"Increasing N values from N={reference_n}; L=sqrt(N/rho), rho={rho:.6g}",
+        minimum_count=2,
+        default=",".join(str(n) for n in default_values),
+    )
+    if values is None:
+        return
+
+    m = int(reference["m"])
+    rc = float(reference["rc"])
+    wraps = bool(reference["wraps"])
+    reps = int(reference["reps"])
+    warmup = int(reference["warmup"])
+    seed_value = reference["seed"]
+    seed = int(seed_value) if seed_value is not None else None
+    print(
+        "Running fixed-density sweep from point 4.1: "
+        f"N_ref={reference_n}, L_ref={l_reference:g}, rho={rho:.6g}, "
+        f"M={m}, rc={rc:g}, seed={seed}, wraps={wraps}, reps={reps}"
+    )
     try:
         directory = sweep_n_fixed_density(
-            rho=rho, rc=rc, m=m, wraps=wraps, n_values=values, reps=reps, seed=seed
-        )
-        overlay = _choose_summary_csv(
-            "Optional free-density timing summary to overlay (Cancel skips)"
+            rho=rho,
+            rc=rc,
+            m=m,
+            wraps=wraps,
+            n_values=values,
+            reps=reps,
+            seed=seed,
+            warmup=warmup,
         )
         chart = plot_time_vs_n(directory / "timing_summary.csv", overlay_csv=overlay)
-        print(f"Saved sweep and chart under {directory}; chart: {chart.name}")
+        print(f"Saved sweep under {directory}")
+        print(f"PNG figure (free vs fixed density): {chart}")
     except (JavaArtifactError, OSError, ValueError, RuntimeError) as exc:
         print(f"Sweep failed: {exc}")
 
 
 def _choose_summary_csv(message: str) -> Path | None:
-    choices = sorted(_OUTPUTS_DIR.glob("**/timing_summary.csv"), reverse=True)
+    choices = sorted(
+        (_OUTPUTS_DIR / "sweep_vary_n").glob("**/timing_summary.csv"),
+        reverse=True,
+    )
     if not choices:
-        print("No existing timing summaries found.")
+        print("No existing timing summaries found. Run the free-density N sweep first.")
         return None
     selected = questionary.select(message, choices=[str(path) for path in choices]).ask()
     return Path(selected) if selected else None
 
 
-def _configure_java() -> None:
-    path = questionary.text("Path to CIM JAR or compiled classpath directory:", default="").ask()
-    if not path:
-        return
-    try:
-        print(f"Configured: {configure_jar_path(path)}")
-    except JavaArtifactError as exc:
-        print(exc)
+def _read_free_density_reference(summary_csv: Path) -> dict[str, object]:
+    """Read controlled point-4.1 parameters so point 4.2 changes only N and L."""
+    with Path(summary_csv).open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows:
+        raise ValueError("the timing summary is empty")
 
+    modes = {str(row.get("density_mode", "free")).strip().lower() for row in rows}
+    if modes != {"free"}:
+        raise ValueError("point 4.2 must reference a free-density point 4.1 sweep")
 
-def _is_neighbor_run_dir(path: Path) -> bool:
-    if not path.is_dir():
-        return False
-    markers = (
-        "particles.csv",
-        "neighbors.csv",
-        "output.csv",
-        "neighbor_view.html",
-        "request.json",
-    )
-    return any((path / name).is_file() for name in markers)
+    def unique_float(column: str) -> float:
+        values = {float(row[column]) for row in rows if row.get(column) not in (None, "")}
+        if len(values) != 1:
+            raise ValueError(f"expected one fixed {column}, got {sorted(values)}")
+        return next(iter(values))
 
+    wraps_values = {
+        str(row.get("wraps", "")).strip().lower() in {"true", "1", "yes"}
+        for row in rows
+    }
+    if len(wraps_values) != 1:
+        raise ValueError("the point 4.1 sweep mixes boundary conditions")
 
-def _open_existing() -> None:
-    if not _OUTPUTS_DIR.exists():
-        print("No output directories found.")
-        return
-    # Prefer clear neighbor_view runs; also allow legacy flat uuid dirs.
-    candidates: list[Path] = []
-    neighbor_root = _OUTPUTS_DIR / "neighbor_view"
-    if neighbor_root.is_dir():
-        candidates.extend(sorted([p for p in neighbor_root.iterdir() if _is_neighbor_run_dir(p)], reverse=True))
-    candidates.extend(
-        sorted(
-            [
-                p
-                for p in _OUTPUTS_DIR.iterdir()
-                if p.is_dir() and p.name != "neighbor_view" and _is_neighbor_run_dir(p)
-            ],
-            reverse=True,
-        )
-    )
-    # De-dupe while preserving order
-    seen: set[Path] = set()
-    unique: list[Path] = []
-    for path in candidates:
-        key = path.resolve()
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(path)
-    if not unique:
-        print("No neighbor-run output directories found.")
-        return
-    selected = questionary.select(
-        "Open output directory:", choices=[str(path) for path in unique]
-    ).ask()
-    if not selected:
-        return
-    try:
-        show_neighbor_view(load_run(Path(selected)))
-    except ValueError as exc:
-        print(f"Cannot open as a neighbor run: {exc}")
+    request_path = Path(summary_csv).parent / "request.json"
+    metadata: dict[str, object] = {}
+    if request_path.is_file():
+        loaded = json.loads(request_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            metadata = loaded
+
+    n_values = sorted({int(float(row["n"])) for row in rows})
+    if len(n_values) < 3:
+        raise ValueError("point 4.1 needs at least three N values")
+    seed_value = metadata.get("seed")
+    seed = int(seed_value) if seed_value is not None else None
+    reps = int(metadata.get("reps", rows[0].get("count", 10)))
+    warmup = int(metadata.get("warmup", 20))
+    return {
+        "n_values": n_values,
+        "l": unique_float("l"),
+        "m": int(unique_float("m")),
+        "rc": unique_float("rc"),
+        "wraps": next(iter(wraps_values)),
+        "seed": seed,
+        "reps": reps,
+        "warmup": warmup,
+    }
 
 
 def main() -> int:
     """Run the interactive menu. Ctrl-C and prompt cancellation exit cleanly."""
     actions = {
         "Interactive neighbor view": _single_run,
-        "Timing sweep: vary M": _run_m_sweep,
-        "Timing sweep: vary N (free density)": _run_n_sweep,
-        "Timing sweep: N at fixed density": _run_fixed_density_sweep,
-        "Configure Java JAR / classpath": _configure_java,
-        "Open an existing output": _open_existing,
+        "Timing vs M (two N values)": _run_m_sweep,
+        "Timing vs N (free density)": _run_n_sweep,
+        "Timing vs N (fixed density + overlay)": _run_fixed_density_sweep,
     }
     try:
         while True:

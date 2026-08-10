@@ -3,10 +3,10 @@
 Timing metric is Java ``algorithm_elapsed_ns`` from ``timing.csv``. Python
 subprocess wall-clock is never treated as the CIM performance metric.
 
-Legacy Main.java limitation
----------------------------
-Current ``Main`` only accepts optional ``N``, hardcodes ``L/M/rc``, forces
-``wraps=false``, and does not emit ``timing.csv`` / ``--reps``. For that CLI:
+Legacy artifact limitation
+--------------------------
+An old ``Main`` artifact may accept only optional ``N``, hardcode ``L/M/rc``,
+force ``wraps=false``, and omit ``timing.csv`` / ``--reps``. For that CLI:
 
 - Sweeps still call ``java_runner.run_cim`` once per parameter point (prefer
   passing ``reps`` so one JVM can loop when the ideal CLI lands).
@@ -19,6 +19,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import secrets
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -121,6 +122,18 @@ def _parse_range_token(token: str) -> list[float]:
     return out
 
 
+# Java particle radii are U[0.23, 0.26]; CIM requires L/M > rc + 2*r_max.
+R_MAX_DEFAULT = 0.26
+DEFAULT_WARMUP = 20
+
+
+def resolve_sweep_seed(seed: int | None) -> int:
+    """Return one concrete seed so every point in a sweep uses controlled input."""
+    if seed is not None:
+        return int(seed)
+    return secrets.randbelow(2_147_483_647)
+
+
 def fixed_density_L(n: int, rho: float) -> float:
     """Domain side length for fixed density: ``L = sqrt(N / rho)``."""
     if n <= 0:
@@ -128,6 +141,26 @@ def fixed_density_L(n: int, rho: float) -> float:
     if rho <= 0:
         raise ValueError(f"rho must be positive, got {rho}")
     return math.sqrt(n / rho)
+
+
+def max_allowed_m(l: float, rc: float, r_max: float = R_MAX_DEFAULT) -> int:
+    """Largest M with ``L/M > rc + 2*r_max`` (enunciado / Java CIM constraint)."""
+    if l <= 0 or rc <= 0 or r_max < 0:
+        raise ValueError("l, rc must be positive; r_max must be non-negative")
+    min_cell = rc + 2.0 * r_max
+    # Need L/M > min_cell => M < L/min_cell
+    m = int(math.floor(l / min_cell - 1e-12))
+    if m < 1:
+        raise ValueError(
+            f"no valid M: L={l} must be greater than rc+2*r_max={min_cell}"
+        )
+    return m
+
+
+def m_values_brute_to_max(l: float, rc: float, r_max: float = R_MAX_DEFAULT) -> list[int]:
+    """M = 1, 2, ..., M_max (brute force through maximum allowed)."""
+    m_max = max_allowed_m(l, rc, r_max)
+    return list(range(1, m_max + 1))
 
 
 def _as_bool_wraps(wraps: bool | str | int) -> bool:
@@ -199,8 +232,8 @@ def _cli_assumes_internal_reps() -> bool:
             return bool(fn())
         except Exception:
             return True
-    # Current Main has no internal --reps loop; prefer honest legacy default.
-    return False
+    # Default to internal reps -- Main now supports --reps + timing.csv.
+    return True
 
 
 def _build_run_request(
@@ -212,6 +245,7 @@ def _build_run_request(
     wraps: bool,
     seed: int | None,
     reps: int,
+    warmup: int,
     output_dir: Path,
 ) -> Any:
     RunRequest = getattr(java_runner, "RunRequest", None)
@@ -223,6 +257,7 @@ def _build_run_request(
         wraps=bool(wraps),
         seed=seed,
         reps=int(reps),
+        warmup=int(warmup),
         output_dir=Path(output_dir),
     )
     if RunRequest is not None:
@@ -395,66 +430,87 @@ def _run_one_param(
     wraps: bool,
     seed: int | None,
     reps: int,
+    warmup: int,
     jar_path: Path | None,
     run_dir: Path,
     density_mode: DensityMode,
     rho: float | None,
     use_internal_reps: bool,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Run one parameter point.
+    """Run one parameter point with ``reps`` timed samples for mean +/- std.
 
     Returns ``(rows, effective_wraps)``. ``effective_wraps`` is what Java actually
     applied (always ``False`` for legacy Main).
     """
     run_dir.mkdir(parents=True, exist_ok=True)
-    call_reps = reps if use_internal_reps else 1
-    request = _build_run_request(
-        n=n, l=l, m=m, rc=rc, wraps=wraps, seed=seed, reps=call_reps, output_dir=run_dir,
-    )
     run_kwargs: dict[str, Any] = {}
     if jar_path is not None:
         run_kwargs["jar_path"] = Path(jar_path)
 
-    # Prefer ideal: one JVM, internal reps. Legacy java_runner may ignore reps.
-    result = java_runner.run_cim(request, **run_kwargs)
-    if result.returncode != 0:
-        log_path = result.output_dir / "process.log"
-        stderr = (result.stderr or "").strip()
-        raise RuntimeError(
-            f"Java CIM failed for n={n}, m={m}, l={l}, rc={rc}, wraps={wraps} "
-            f"(exit {result.returncode}). stderr: {stderr or '(empty)'}. "
-            f"See {log_path}"
-        )
-    effective_wraps = False if result.legacy else wraps
-    if result.legacy and wraps:
-        warnings.warn(
-            "Legacy Main hardcodes wraps=false; sweep rows record walls, not Periodic.",
-            UserWarning,
-            stacklevel=2,
-        )
-    rows, _ok = _collect_rows_from_run(
-        result,
-        n=n, m=m, l=l, rc=rc, wraps=effective_wraps, seed=seed, reps=call_reps,
-        density_mode=density_mode, rho=rho, run_dir=run_dir,
-    )
-    if (
-        not use_internal_reps
-        and reps > 1
-        and all(not math.isfinite(float(r["algorithm_elapsed_ns"])) for r in rows)
-    ):
-        # Expand placeholders with the *effective* BC, never the requested one.
-        rows = _nan_timing_rows(
+    def _invoke(out: Path, call_reps: int) -> tuple[Any, list[dict[str, Any]], bool]:
+        request = _build_run_request(
             n=n,
-            m=m,
             l=l,
+            m=m,
             rc=rc,
-            wraps=effective_wraps,
+            wraps=wraps,
             seed=seed,
-            reps=reps,
-            density_mode=density_mode,
-            rho=rho,
+            reps=call_reps,
+            warmup=warmup,
+            output_dir=out,
         )
-    return rows, effective_wraps
+        result = java_runner.run_cim(request, **run_kwargs)
+        if result.returncode != 0:
+            log_path = result.output_dir / "process.log"
+            stderr = (result.stderr or "").strip()
+            raise RuntimeError(
+                f"Java CIM failed for n={n}, m={m}, l={l}, rc={rc}, wraps={wraps} "
+                f"(exit {result.returncode}). stderr: {stderr or '(empty)'}. "
+                f"See {log_path}"
+            )
+        effective = False if result.legacy else wraps
+        if result.legacy and wraps:
+            warnings.warn(
+                "Legacy Main hardcodes wraps=false; sweep rows record walls, not Periodic.",
+                UserWarning,
+                stacklevel=3,
+            )
+        collected, _ok = _collect_rows_from_run(
+            result,
+            n=n, m=m, l=l, rc=rc, wraps=effective, seed=seed, reps=call_reps,
+            density_mode=density_mode, rho=rho, run_dir=out,
+        )
+        return result, collected, effective
+
+    # Prefer one JVM with --reps (ideal Main). Otherwise launch once per rep so
+    # mean +/- std error bars are real, not std=0 from a single sample.
+    if use_internal_reps or reps <= 1:
+        _result, rows, effective_wraps = _invoke(run_dir, reps if use_internal_reps else 1)
+        if (
+            not use_internal_reps
+            and reps > 1
+            and all(not math.isfinite(float(r["algorithm_elapsed_ns"])) for r in rows)
+        ):
+            rows = _nan_timing_rows(
+                n=n, m=m, l=l, rc=rc, wraps=effective_wraps, seed=seed, reps=reps,
+                density_mode=density_mode, rho=rho,
+            )
+        return rows, effective_wraps
+
+    all_rows: list[dict[str, Any]] = []
+    effective_wraps = wraps
+    for rep_i in range(1, int(reps) + 1):
+        sub = run_dir / f"rep_{rep_i}"
+        _result, rows, effective_wraps = _invoke(sub, 1)
+        if not rows:
+            rows = _nan_timing_rows(
+                n=n, m=m, l=l, rc=rc, wraps=effective_wraps, seed=seed, reps=1,
+                density_mode=density_mode, rho=rho,
+            )
+        for row in rows:
+            row["rep"] = rep_i
+            all_rows.append(row)
+    return all_rows, effective_wraps
 
 
 def _mean_std(values: Sequence[float]) -> tuple[float, float, int]:
@@ -469,6 +525,19 @@ def _mean_std(values: Sequence[float]) -> tuple[float, float, int]:
     return mean, math.sqrt(var), count
 
 
+def _rho_key(rho: Any) -> float | None:
+    """Stable group key for rho -- NaN must not split groups (NaN != NaN)."""
+    if rho is None:
+        return None
+    try:
+        value = float(rho)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(value):
+        return None
+    return value
+
+
 def _summarize(raw_rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for row in raw_rows:
@@ -479,7 +548,7 @@ def _summarize(raw_rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             float(row["rc"]),
             bool(row["wraps"]),
             row.get("density_mode", "free"),
-            row.get("rho", float("nan")),
+            _rho_key(row.get("rho")),
         )
         groups.setdefault(key, []).append(row)
 
@@ -499,7 +568,7 @@ def _summarize(raw_rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 "std_elapsed_ns": std,
                 "count": count,
                 "density_mode": density_mode,
-                "rho": rho if rho is not None else float("nan"),
+                "rho": float("nan") if rho is None else rho,
             }
         )
     return summary
@@ -545,6 +614,16 @@ def _finalize_sweep(
     )
     request_payload["java_timing_samples"] = valid
     request_payload["legacy_timing_missing"] = valid == 0
+    expected_reps = int(request_payload.get("reps") or 1)
+    short = [row for row in summary if int(row.get("count") or 0) < expected_reps]
+    if short and valid > 0:
+        warnings.warn(
+            f"{len(short)} summary row(s) have count < requested reps={expected_reps}; "
+            "error bars may be unreliable. Check Java --reps / timing.csv.",
+            UserWarning,
+            stacklevel=2,
+        )
+        request_payload["reps_mismatch"] = True
     if valid == 0:
         request_payload["timing_caveat"] = (
             "algorithm_elapsed_ns missing from Java outputs (legacy Main). "
@@ -556,19 +635,28 @@ def _finalize_sweep(
 
 def sweep_m(
     *,
-    n: int,
+    n: int | None = None,
+    n_values: Sequence[int | float] | None = None,
     l: float,
     rc: float,
     wraps: bool,
     m_values: Sequence[int | float],
     reps: int,
     seed: int | None = None,
+    warmup: int = DEFAULT_WARMUP,
     jar_path: Path | None = None,
     outputs_root: Path | None = None,
 ) -> Path:
-    """Vary M with fixed N, L, rc, wraps. Write CSVs under ``outputs/<sweep_id>/``."""
+    """Vary M for one or more N (enunciado §3: intermediate + max N).
+
+    For each N, M runs from the provided list (typically 1..M_max). Summary rows
+    keep ``n`` so plots can draw one mean+/-std series per N.
+    """
     if reps < 1:
         raise ValueError("reps must be >= 1")
+    if warmup < 0:
+        raise ValueError("warmup must be >= 0")
+    effective_seed = resolve_sweep_seed(seed)
     wraps_b = _as_bool_wraps(wraps)
     m_list = [int(v) for v in m_values]
     if not m_list:
@@ -576,8 +664,27 @@ def sweep_m(
     if any(m < 1 for m in m_list):
         raise ValueError("all m_values must be >= 1")
 
+    if n_values is not None:
+        n_list = [int(v) for v in n_values]
+    elif n is not None:
+        n_list = [int(n)]
+    else:
+        raise ValueError("provide n or n_values")
+    if not n_list or any(v < 1 for v in n_list):
+        raise ValueError("all n values must be >= 1")
+
+    # Reject M above the CIM maximum up front (Java would also error).
+    m_max = max_allowed_m(float(l), float(rc))
+    too_large = [m for m in m_list if m > m_max]
+    if too_large:
+        raise ValueError(
+            f"M values {too_large} exceed maximum allowed M={m_max} "
+            f"for L={l}, rc={rc} (need L/M > rc+2*r_max with r_max={R_MAX_DEFAULT})"
+        )
+
+    n_tag = "-".join(_fmt_param(v) for v in n_list)
     clear = (
-        f"N{_fmt_param(n)}_L{_fmt_param(l)}_rc{_fmt_param(rc)}_{_bc_tag(wraps_b)}"
+        f"N{n_tag}_L{_fmt_param(l)}_rc{_fmt_param(rc)}_{_bc_tag(wraps_b)}"
         f"_M{m_list[0]}-{m_list[-1]}"
     )
     sweep_dir = _new_sweep_dir("m", outputs_root, clear_name=clear)
@@ -585,37 +692,43 @@ def sweep_m(
     use_internal = _cli_assumes_internal_reps()
     effective_wraps: bool | None = None
 
-    for m in m_list:
-        run_dir = sweep_dir / "runs" / f"m_{m}"
-        rows, eff = _run_one_param(
-            n=int(n),
-            l=float(l),
-            m=m,
-            rc=float(rc),
-            wraps=wraps_b,
-            seed=seed,
-            reps=reps,
-            jar_path=jar_path,
-            run_dir=run_dir,
-            density_mode="free",
-            rho=None,
-            use_internal_reps=use_internal,
-        )
-        effective_wraps = eff if effective_wraps is None else (effective_wraps and eff)
-        raw_rows.extend(rows)
+    for n_i in n_list:
+        for m in m_list:
+            run_dir = sweep_dir / "runs" / f"n_{n_i}" / f"m_{m}"
+            rows, eff = _run_one_param(
+                n=int(n_i),
+                l=float(l),
+                m=m,
+                rc=float(rc),
+                wraps=wraps_b,
+                seed=effective_seed,
+                reps=reps,
+                warmup=warmup,
+                jar_path=jar_path,
+                run_dir=run_dir,
+                density_mode="free",
+                rho=None,
+                use_internal_reps=use_internal,
+            )
+            effective_wraps = eff if effective_wraps is None else (effective_wraps and eff)
+            raw_rows.extend(rows)
 
     return _finalize_sweep(
         sweep_dir,
         request_payload={
             "sweep_type": "m",
-            "n": int(n),
+            "n_values": n_list,
+            "n": n_list[0] if len(n_list) == 1 else n_list,
             "l": float(l),
             "rc": float(rc),
             "wraps": wraps_b if effective_wraps is None else effective_wraps,
             "requested_wraps": wraps_b,
             "m_values": m_list,
+            "m_max_allowed": m_max,
             "reps": int(reps),
-            "seed": seed,
+            "warmup": int(warmup),
+            "seed": effective_seed,
+            "requested_seed": seed,
             "jar_path": str(jar_path) if jar_path else None,
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "prefer_internal_reps": use_internal,
@@ -633,18 +746,27 @@ def sweep_n(
     n_values: Sequence[int | float],
     reps: int,
     seed: int | None = None,
+    warmup: int = DEFAULT_WARMUP,
     jar_path: Path | None = None,
     outputs_root: Path | None = None,
 ) -> Path:
     """Vary N at free density (fixed L). Write CSVs under ``outputs/<sweep_id>/``."""
     if reps < 1:
         raise ValueError("reps must be >= 1")
+    if warmup < 0:
+        raise ValueError("warmup must be >= 0")
+    effective_seed = resolve_sweep_seed(seed)
     wraps_b = _as_bool_wraps(wraps)
     n_list = [int(v) for v in n_values]
     if not n_list:
         raise ValueError("n_values is empty")
     if any(n < 1 for n in n_list):
         raise ValueError("all n_values must be >= 1")
+    m_max = max_allowed_m(float(l), float(rc))
+    if int(m) > m_max:
+        raise ValueError(
+            f"M={m} exceeds maximum allowed M={m_max} for L={l}, rc={rc}"
+        )
 
     clear = (
         f"L{_fmt_param(l)}_M{_fmt_param(m)}_rc{_fmt_param(rc)}_{_bc_tag(wraps_b)}"
@@ -663,8 +785,9 @@ def sweep_n(
             m=int(m),
             rc=float(rc),
             wraps=wraps_b,
-            seed=seed,
+            seed=effective_seed,
             reps=reps,
+            warmup=warmup,
             jar_path=jar_path,
             run_dir=run_dir,
             density_mode="free",
@@ -685,7 +808,9 @@ def sweep_n(
             "requested_wraps": wraps_b,
             "n_values": n_list,
             "reps": int(reps),
-            "seed": seed,
+            "warmup": int(warmup),
+            "seed": effective_seed,
+            "requested_seed": seed,
             "density_mode": "free",
             "jar_path": str(jar_path) if jar_path else None,
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -704,12 +829,16 @@ def sweep_n_fixed_density(
     wraps: bool,
     reps: int,
     seed: int | None = None,
+    warmup: int = DEFAULT_WARMUP,
     jar_path: Path | None = None,
     outputs_root: Path | None = None,
 ) -> Path:
     """Vary N with ``L = sqrt(N / rho)`` per point. Write CSVs under ``outputs/<sweep_id>/``."""
     if reps < 1:
         raise ValueError("reps must be >= 1")
+    if warmup < 0:
+        raise ValueError("warmup must be >= 0")
+    effective_seed = resolve_sweep_seed(seed)
     if rho <= 0:
         raise ValueError("rho must be positive")
     wraps_b = _as_bool_wraps(wraps)
@@ -727,6 +856,20 @@ def sweep_n_fixed_density(
     raw_rows: list[dict[str, Any]] = []
     use_internal = _cli_assumes_internal_reps()
     l_by_n: dict[int, float] = {n: fixed_density_L(n, float(rho)) for n in n_list}
+    invalid: list[tuple[int, float, int]] = []
+    for n, l_value in l_by_n.items():
+        try:
+            m_max_for_n = max_allowed_m(l_value, float(rc))
+        except ValueError:
+            m_max_for_n = 0
+        if int(m) > m_max_for_n:
+            invalid.append((n, l_value, m_max_for_n))
+    if invalid:
+        details = ", ".join(
+            f"N={n}: L={l_value:.6g}, M_max={m_max}"
+            for n, l_value, m_max in invalid
+        )
+        raise ValueError(f"M={m} is invalid for the fixed-density sweep ({details})")
     effective_wraps: bool | None = None
 
     for n in n_list:
@@ -738,8 +881,9 @@ def sweep_n_fixed_density(
             m=int(m),
             rc=float(rc),
             wraps=wraps_b,
-            seed=seed,
+            seed=effective_seed,
             reps=reps,
+            warmup=warmup,
             jar_path=jar_path,
             run_dir=run_dir,
             density_mode="fixed",
@@ -761,7 +905,9 @@ def sweep_n_fixed_density(
             "n_values": n_list,
             "l_by_n": {str(k): v for k, v in l_by_n.items()},
             "reps": int(reps),
-            "seed": seed,
+            "warmup": int(warmup),
+            "seed": effective_seed,
+            "requested_seed": seed,
             "density_mode": "fixed",
             "jar_path": str(jar_path) if jar_path else None,
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),

@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "CLI_MODE",
     "RunRequest",
     "RunResult",
     "JavaArtifactError",
@@ -64,10 +65,19 @@ __all__ = [
     "resolve_java_command",
     "build_cim_command",
     "run_cim",
+    "supports_reps",
     "validate_run_request",
     "simulation_root",
     "default_outputs_dir",
 ]
+
+# Ideal flag CLI is the default (`Main run --n ... --reps ...`).
+CLI_MODE = "ideal"
+
+
+def supports_reps() -> bool:
+    """Current Main accepts ``--reps`` and emits one timing row per repetition."""
+    return True
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -122,6 +132,7 @@ class RunRequest:
     wraps: bool
     seed: int | None = None
     reps: int = 1
+    warmup: int = 0
     output_dir: Path | None = None
 
 
@@ -133,6 +144,12 @@ def validate_run_request(request: RunRequest) -> None:
         raise ValueError(f"m must be a positive int, got {request.m!r}")
     if not isinstance(request.reps, int) or isinstance(request.reps, bool) or request.reps < 1:
         raise ValueError(f"reps must be a positive int, got {request.reps!r}")
+    if (
+        not isinstance(request.warmup, int)
+        or isinstance(request.warmup, bool)
+        or request.warmup < 0
+    ):
+        raise ValueError(f"warmup must be a non-negative int, got {request.warmup!r}")
     if not math.isfinite(request.l) or request.l <= 0:
         raise ValueError(f"l must be a finite positive float, got {request.l!r}")
     if not math.isfinite(request.rc) or request.rc <= 0:
@@ -330,7 +347,7 @@ def build_cim_command(
     out = output_dir if output_dir is not None else request.output_dir
 
     if use_legacy:
-        # Current Main.java: optional args[0] = N only.
+        # The legacy artifact accepts only an optional positional N.
         command = [*base, str(int(request.n))]
         return command, True, mode, artifact
 
@@ -352,6 +369,8 @@ def build_cim_command(
         _bool_cli(request.wraps),
         "--reps",
         str(int(request.reps)),
+        "--warmup",
+        str(int(request.warmup)),
     ]
     if request.seed is not None:
         command.extend(["--seed", str(int(request.seed))])
@@ -401,6 +420,7 @@ def _write_request_json(
         "requested_wraps": requested_wraps,
         "seed": request.seed,
         "reps": request.reps,
+        "warmup": request.warmup,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "command": list(command),
         "legacy": legacy,
@@ -414,10 +434,10 @@ def _write_request_json(
     }
     if legacy:
         payload["legacy_wraps_note"] = (
-            "Current Main.java hardcodes nearestNeighbour(..., false). "
+            "The legacy Main.java hardcodes nearestNeighbour(..., false). "
             "Periodic BC was requested but not applied."
             if requested_wraps
-            else "Current Main.java hardcodes nearestNeighbour(..., false)."
+            else "The legacy Main.java hardcodes nearestNeighbour(..., false)."
         )
     if returncode is not None:
         payload["returncode"] = returncode

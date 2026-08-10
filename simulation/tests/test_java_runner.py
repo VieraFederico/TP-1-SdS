@@ -35,6 +35,7 @@ class TestBuildCommand(unittest.TestCase):
                 wraps=False,
                 seed=7,
                 reps=3,
+                warmup=20,
                 output_dir=Path("out"),
             )
             cmd, legacy, mode, _artifact = build_cim_command(
@@ -47,6 +48,7 @@ class TestBuildCommand(unittest.TestCase):
         self.assertEqual(cmd[0:3], ["java", "-jar", str(jar)])
         self.assertIn("run", cmd)
         self.assertIn("--output-dir", cmd)
+        self.assertEqual(cmd[cmd.index("--warmup") + 1], "20")
 
     def test_ideal_cli_wraps_true(self) -> None:
         jar = Path("dummy.jar").resolve()
@@ -161,6 +163,19 @@ class TestPathsAndValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_run_request(
                 RunRequest(n=10, l=float("nan"), m=5, rc=1.0, wraps=False)
+            )
+
+    def test_validate_rejects_negative_warmup(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_run_request(
+                RunRequest(
+                    n=10,
+                    l=20.0,
+                    m=5,
+                    rc=1.0,
+                    wraps=False,
+                    warmup=-1,
+                )
             )
 
 
